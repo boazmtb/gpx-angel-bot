@@ -28,17 +28,14 @@ bot.onText(/\/start/, (msg) => {
   bot.sendMessage(chatId,
     `📍 *GPS Heaven - המלאך השומר שלך לקבצי GPX*\n\n` +
     `שלח לי קישור מ:\n` +
-    `🟠 Strava\n` +
-    `🔵 Garmin Connect\n` +
-    `🟢 Komoot\n` +
-    `🟡 Wikiloc\n` +
-    `🗺️ Israel Hiking Map\n` +
-    `⛰️ Mapeak\n` +
-    `🧭 TwoNav Cloud\n` +
-    `📱 Horux\n\n` +
+    `🟠 Strava  🔵 Garmin Connect\n` +
+    `🟢 Komoot  🟡 Wikiloc\n` +
+    `🗺️ Israel Hiking  ⛰️ Mapeak\n` +
+    `🧭 TwoNav Cloud  📱 Horux\n\n` +
     `ואחזיר לך קובץ GPX! 🎉\n\n` +
-    `📂 שלח קובץ GPX שבור ← אתקן אותו\n` +
-    `🔍 /search שם\\_מסלול ← חיפוש בספרייה\n` +
+    `📂 *שלח קובץ GPX שבור* ← אתקן אותו\n` +
+    `🔍 /search שם ← חיפוש בספרייה\n` +
+    `📄 /gpx שם ← חיפוש GPX בקבוצות\n` +
     `🌲 /kkl ← מסלולי קק"ל\n` +
     `❓ /help ← עזרה`,
     { parse_mode: "Markdown" }
@@ -52,9 +49,12 @@ bot.onText(/\/help/, (msg) => {
     `📎 *שלח קישור* — מסטרבה/גרמין/קומוט/ויקילוק ← מקבל GPX\n` +
     `📂 *שלח קובץ GPX* — שבור/עם קפיצות ← מקבל מרופא\n` +
     `🔍 /search שם ← חיפוש מסלול בספרייה\n` +
+    `📄 /gpx שם ← חיפוש GPX בקבוצות טלגרם\n` +
+    `📥 /getgpx שם ← הורדת GPX שנמצא\n` +
     `🌲 /kkl ← מסלולי קק"ל רשמיים\n` +
+    `📊 /stats ← סטטיסטיקות (אדמין)\n` +
     `🌐 ${GPX_HEAVEN_URL} ← אתר מלא\n\n` +
-    `💡 *טיפ:* אפשר גם לשתף ישירות מהאפליקציה (Share → Telegram)`,
+    `💡 *טיפ:* הוסף אותי לקבוצת טלגרם ואאנדקס קבצי GPX שמשותפים שם!`,
     { parse_mode: "Markdown" }
   );
 });
@@ -187,9 +187,145 @@ bot.on("message", async (msg) => {
   }
 });
 
+// --- Group GPX file indexing ---
+// When bot is added to a group, it indexes GPX files shared there
+const groupGpxIndex = new Map(); // groupId -> [{ fileId, fileName, caption, date, fromUser }]
+
+bot.on("document", async (msg) => {
+  // Handle group GPX file indexing (separate from private chat healing)
+  if (msg.chat.type === "group" || msg.chat.type === "supergroup") {
+    const doc = msg.document;
+    if (doc.file_name && (doc.file_name.endsWith(".gpx") || doc.file_name.endsWith(".GPX"))) {
+      const groupId = msg.chat.id;
+      if (!groupGpxIndex.has(groupId)) groupGpxIndex.set(groupId, []);
+      groupGpxIndex.get(groupId).push({
+        fileId: doc.file_id,
+        fileName: doc.file_name,
+        caption: msg.caption || "",
+        date: msg.date,
+        fromUser: msg.from?.first_name || "unknown",
+      });
+      console.log(`Indexed GPX in group ${groupId}: ${doc.file_name}`);
+    }
+    return; // don't process group messages as heal requests
+  }
+});
+
+// --- /gpx search in groups ---
+bot.onText(/\/gpx\s+(.+)/, async (msg, match) => {
+  const chatId = msg.chat.id;
+  const query = match[1].trim().toLowerCase();
+
+  // Search across all indexed groups
+  const results = [];
+  for (const [groupId, files] of groupGpxIndex) {
+    for (const f of files) {
+      if (f.fileName.toLowerCase().includes(query) || f.caption.toLowerCase().includes(query)) {
+        results.push(f);
+      }
+    }
+  }
+
+  // Also search admin backend
+  try {
+    const res = await fetch(`https://admin.weather.yoffe.net/api/gpx/search?q=${encodeURIComponent(query)}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.results && data.results.length > 0) {
+        for (const r of data.results.slice(0, 5)) {
+          results.push({
+            fileId: null,
+            fileName: r.filename || r.name,
+            caption: r.description || "",
+            date: null,
+            fromUser: r.source || "ספרייה",
+            dbId: r.id,
+          });
+        }
+      }
+    }
+  } catch (e) {}
+
+  if (results.length === 0) {
+    bot.sendMessage(chatId, `🔍 לא נמצאו קבצי GPX עבור: *${query}*\n\nנסה מילות חיפוש אחרות.`, { parse_mode: "Markdown" });
+    return;
+  }
+
+  let reply = `🔍 נמצאו ${results.length} תוצאות עבור: *${query}*\n\n`;
+  for (const r of results.slice(0, 10)) {
+    reply += `📄 *${r.fileName}*`;
+    if (r.caption) reply += ` — ${r.caption}`;
+    if (r.fromUser) reply += ` (${r.fromUser})`;
+    reply += "\n";
+  }
+  reply += "\nשלח /getgpx שם\\_קובץ לקבלת הקובץ";
+
+  bot.sendMessage(chatId, reply, { parse_mode: "Markdown" });
+});
+
+// --- /getgpx - retrieve a specific GPX from index ---
+bot.onText(/\/getgpx\s+(.+)/, async (msg, match) => {
+  const chatId = msg.chat.id;
+  const query = match[1].trim().toLowerCase();
+
+  // Search groups
+  for (const [groupId, files] of groupGpxIndex) {
+    const found = files.find((f) => f.fileName.toLowerCase().includes(query));
+    if (found && found.fileId) {
+      try {
+        await bot.sendDocument(chatId, found.fileId, {
+          caption: `📄 ${found.fileName}\n👤 שותף ע"י: ${found.fromUser}`,
+        });
+        return;
+      } catch (e) {}
+    }
+  }
+
+  // Search admin backend
+  try {
+    const res = await fetch(`https://admin.weather.yoffe.net/api/gpx/search?q=${encodeURIComponent(query)}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.results && data.results.length > 0) {
+        const r = data.results[0];
+        const dlRes = await fetch(`https://admin.weather.yoffe.net/api/gpx/${r.id}/download`);
+        if (dlRes.ok) {
+          const gpxText = await dlRes.text();
+          const gpxBuffer = Buffer.from(gpxText, "utf-8");
+          await bot.sendDocument(chatId, gpxBuffer, {
+            caption: `📄 *${r.name}*\n📂 מקור: ${r.source || "ספרייה"}`,
+            parse_mode: "Markdown",
+          }, {
+            filename: r.filename || `${r.name}.gpx`,
+            contentType: "application/gpx+xml",
+          });
+          return;
+        }
+      }
+    }
+  } catch (e) {}
+
+  bot.sendMessage(chatId, `❌ לא נמצא קובץ GPX עבור: *${query}*`, { parse_mode: "Markdown" });
+});
+
+// --- /stats - bot stats for admin ---
+bot.onText(/\/stats/, (msg) => {
+  if (String(msg.chat.id) !== ADMIN_CHAT_ID) return;
+  let totalFiles = 0;
+  let totalGroups = groupGpxIndex.size;
+  for (const files of groupGpxIndex.values()) totalFiles += files.length;
+  bot.sendMessage(msg.chat.id,
+    `📊 *סטטיסטיקות GPX Angel*\n\n` +
+    `👥 קבוצות מאונדקסות: ${totalGroups}\n` +
+    `📄 קבצי GPX מאונדקסים: ${totalFiles}\n` +
+    `🤖 גרסה: 1.1.0`,
+    { parse_mode: "Markdown" }
+  );
+});
+
 // --- Health check endpoint ---
 app.get("/", (req, res) => {
-  res.json({ status: "ok", bot: "gpx_angel_bot", version: "1.0.0" });
+  res.json({ status: "ok", bot: "gpx_angel_bot", version: "1.1.0" });
 });
 
 app.get("/health", (req, res) => {

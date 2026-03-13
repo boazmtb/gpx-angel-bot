@@ -11,206 +11,231 @@ const SERVICES = [
   { id: "horux", name: "Horux", icon: "📱", patterns: ["horux"] },
 ];
 
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+
 function detectService(link) {
   if (!link) return null;
   const lower = link.toLowerCase();
   return SERVICES.find((s) => s.patterns.some((p) => lower.includes(p))) || null;
 }
 
-// Extract route/activity ID from URL
-function extractId(link, service) {
-  const url = new URL(link);
-  const parts = url.pathname.split("/").filter(Boolean);
-
-  switch (service.id) {
-    case "strava":
-      // strava.com/activities/12345 or strava.com/routes/12345
-      return { type: parts[0], id: parts[1] };
-    case "garmin":
-      // connect.garmin.com/modern/activity/12345
-      return { type: "activity", id: parts.find((p) => /^\d+$/.test(p)) };
-    case "komoot":
-      // komoot.com/tour/12345 or komoot.com/collection/12345
-      return { type: parts[0], id: parts[1] };
-    case "wikiloc":
-      // wikiloc.com/mountain-biking-trails/trail-name-12345
-      const wikiMatch = parts[parts.length - 1]?.match(/-(\d+)$/);
-      return { type: "trail", id: wikiMatch?.[1] };
-    case "israelhiking":
-      // israelhiking.osm.org.il/share/XXXXX
-      return { type: "share", id: parts[parts.length - 1] };
-    case "mapeak":
-      return { type: "route", id: parts[parts.length - 1] };
-    default:
-      return { type: "unknown", id: parts[parts.length - 1] };
+function extractId(link) {
+  try {
+    const url = new URL(link);
+    const parts = url.pathname.split("/").filter(Boolean);
+    const numericId = parts.find((p) => /^\d+$/.test(p));
+    return { parts, numericId, url };
+  } catch (e) {
+    return { parts: [], numericId: null, url: null };
   }
 }
 
 async function fetchGpxFromLink(link, service) {
-  const info = extractId(link, service);
+  const { parts, numericId } = extractId(link);
 
   switch (service.id) {
     case "strava":
-      return await fetchStrava(link, info);
+      return await fetchStrava(link, parts, numericId);
     case "garmin":
-      return await fetchGarmin(link, info);
+      return await fetchGarmin(link, parts, numericId);
     case "komoot":
-      return await fetchKomoot(link, info);
+      return await fetchKomoot(link, parts, numericId);
     case "wikiloc":
-      return await fetchWikiloc(link, info);
+      return await fetchWikiloc(link, parts, numericId);
     case "israelhiking":
-      return await fetchIsraelHiking(link, info);
+      return await fetchIsraelHiking(link, parts, numericId);
     case "mapeak":
-      return await fetchMapeak(link, info);
+      return await fetchMapeak(link, parts, numericId);
     default:
-      return { gpx: null, message: "שירות זה עדיין לא נתמך. בקרוב!" };
+      return { gpx: null, message: `תמיכה ב-${service.name} בפיתוח. בינתיים, הורד GPX ושלח לי לריפוי.` };
   }
 }
 
 // --- Strava ---
-async function fetchStrava(link, info) {
-  if (!info.id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה פעילות מהקישור" };
+async function fetchStrava(link, parts, id) {
+  if (!id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
 
-  // Strava route GPX export (public routes only)
-  if (info.type === "routes") {
+  const isRoute = parts.includes("routes");
+  if (isRoute) {
     try {
-      const gpxUrl = `https://www.strava.com/routes/${info.id}/export_gpx`;
-      const res = await fetch(gpxUrl, { redirect: "follow" });
+      const res = await fetch(`https://www.strava.com/routes/${id}/export_gpx`, { redirect: "follow" });
       if (res.ok) {
         const gpx = await res.text();
-        if (gpx.includes("<gpx")) {
-          return { gpx, filename: `strava_route_${info.id}.gpx` };
-        }
+        if (gpx.includes("<gpx")) return { gpx, filename: `strava_route_${id}.gpx` };
       }
     } catch (e) {}
   }
 
+  // Try scraping page for polyline
+  try {
+    const pageRes = await fetch(link, { headers: { "User-Agent": UA }, redirect: "follow" });
+    const html = await pageRes.text();
+    const polyMatch = html.match(/"polyline"\s*:\s*"([^"]+)"/);
+    if (polyMatch) {
+      const coords = decodePolyline(polyMatch[1]);
+      return { gpx: coordsToGpx(coords, `Strava ${isRoute ? "Route" : "Activity"} ${id}`), filename: `strava_${id}.gpx` };
+    }
+  } catch (e) {}
+
   return {
     gpx: null,
-    message: "פעילויות סטרבה דורשות הרשאה. נסה לשתף כ-Route ציבורי, או הורד GPX מהאפליקציה ושלח לי לריפוי.",
+    message: "פעילות סטרבה לא ציבורית או לא זמינה. נסה: הגדרות פרטיות → Everyone, או הורד GPX מהאפליקציה ושלח לי.",
   };
 }
 
 // --- Garmin ---
-async function fetchGarmin(link, info) {
-  if (!info.id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה פעילות מהקישור" };
+async function fetchGarmin(link, parts, id) {
+  if (!id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
 
-  // Garmin public activity GPX export
-  try {
-    const gpxUrl = `https://connect.garmin.com/modern/proxy/download-service/export/gpx/activity/${info.id}`;
-    const res = await fetch(gpxUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
-      redirect: "follow",
-    });
-    if (res.ok) {
-      const gpx = await res.text();
-      if (gpx.includes("<gpx")) {
-        return { gpx, filename: `garmin_${info.id}.gpx` };
+  const isCourse = link.includes("/course/");
+
+  // Try course endpoints
+  if (isCourse) {
+    for (const endpoint of [
+      `https://connect.garmin.com/modern/proxy/course-service/course/gpx/${id}`,
+      `https://connect.garmin.com/proxy/course-service/course/gpx/${id}`,
+    ]) {
+      try {
+        const res = await fetch(endpoint, {
+          headers: { "User-Agent": UA, NK: "NT" },
+          redirect: "follow",
+        });
+        if (res.ok) {
+          const gpx = await res.text();
+          if (gpx.includes("<gpx")) return { gpx, filename: `garmin_course_${id}.gpx` };
+        }
+      } catch (e) {}
+    }
+  }
+
+  // Try activity export
+  if (!isCourse) {
+    try {
+      const res = await fetch(
+        `https://connect.garmin.com/modern/proxy/download-service/export/gpx/activity/${id}`,
+        { headers: { "User-Agent": UA, NK: "NT" }, redirect: "follow" }
+      );
+      if (res.ok) {
+        const gpx = await res.text();
+        if (gpx.includes("<gpx")) return { gpx, filename: `garmin_activity_${id}.gpx` };
       }
+    } catch (e) {}
+  }
+
+  // Try scraping page
+  try {
+    const pageRes = await fetch(link, { headers: { "User-Agent": UA }, redirect: "follow" });
+    const html = await pageRes.text();
+
+    const polyMatch = html.match(/"encodedPolyline"\s*:\s*"([^"]+)"/);
+    if (polyMatch) {
+      const coords = decodePolyline(polyMatch[1]);
+      return { gpx: coordsToGpx(coords, `Garmin ${isCourse ? "Course" : "Activity"} ${id}`), filename: `garmin_${id}.gpx` };
+    }
+
+    const geoMatch = html.match(/"coordinates"\s*:\s*(\[\[[\s\S]*?\]\])/);
+    if (geoMatch) {
+      const raw = JSON.parse(geoMatch[1]);
+      const coords = raw.map((c) => ({ lat: c[1], lon: c[0], ele: c[2] }));
+      return { gpx: coordsToGpx(coords, `Garmin ${isCourse ? "Course" : "Activity"} ${id}`), filename: `garmin_${id}.gpx` };
     }
   } catch (e) {}
 
   return {
     gpx: null,
-    message: "לא הצלחתי להוריד מגרמין. ודא שהפעילות ציבורית, או הורד GPX ושלח לי.",
+    message: "גרמין דורש התחברות. נסה: פתח בדפדפן → התחבר → הורד GPX → שלח לי לריפוי.",
   };
 }
 
 // --- Komoot ---
-async function fetchKomoot(link, info) {
-  if (!info.id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
+async function fetchKomoot(link, parts, id) {
+  if (!id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
 
-  // Komoot public tour GPX
+  // Direct GPX API
   try {
-    const gpxUrl = `https://www.komoot.com/api/v007/tours/${info.id}.gpx`;
-    const res = await fetch(gpxUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
+    const res = await fetch(`https://www.komoot.com/api/v007/tours/${id}.gpx`, {
+      headers: { "User-Agent": UA },
       redirect: "follow",
     });
     if (res.ok) {
       const gpx = await res.text();
-      if (gpx.includes("<gpx")) {
-        return { gpx, filename: `komoot_${info.id}.gpx` };
-      }
+      if (gpx.includes("<gpx")) return { gpx, filename: `komoot_${id}.gpx` };
     }
   } catch (e) {}
 
-  // Try alternative endpoint
+  // Scrape page for coordinates
   try {
-    const pageRes = await fetch(link, {
-      headers: { "User-Agent": "Mozilla/5.0" },
-      redirect: "follow",
-    });
+    const pageRes = await fetch(link, { headers: { "User-Agent": UA }, redirect: "follow" });
     const html = await pageRes.text();
-    const coordsMatch = html.match(/"coordinates":\s*(\[[\s\S]*?\]\])/);
+    const coordsMatch = html.match(/"coordinates"\s*:\s*(\[[\s\S]*?\]\])/);
     if (coordsMatch) {
-      const coords = JSON.parse(coordsMatch[1]);
-      const gpx = coordsToGpx(coords, `Komoot Tour ${info.id}`);
-      return { gpx, filename: `komoot_${info.id}.gpx` };
+      const raw = JSON.parse(coordsMatch[1]);
+      const coords = raw.map((c) => ({ lat: c[1], lon: c[0], ele: c[2] }));
+      return { gpx: coordsToGpx(coords, `Komoot Tour ${id}`), filename: `komoot_${id}.gpx` };
     }
   } catch (e) {}
 
-  return {
-    gpx: null,
-    message: "לא הצלחתי להוריד מקומוט. ודא שהסיור ציבורי.",
-  };
+  return { gpx: null, message: "לא הצלחתי להוריד מקומוט. ודא שהסיור ציבורי." };
 }
 
 // --- Wikiloc ---
-async function fetchWikiloc(link, info) {
-  if (!info.id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
+async function fetchWikiloc(link, parts, id) {
+  // Wikiloc IDs are at end of slug: trail-name-12345
+  const lastPart = parts[parts.length - 1] || "";
+  const wikiMatch = lastPart.match(/-(\d+)$/);
+  const trailId = id || wikiMatch?.[1];
+  if (!trailId) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
 
   try {
-    const gpxUrl = `https://www.wikiloc.com/wikiloc/download.do?id=${info.id}`;
-    const res = await fetch(gpxUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
+    const res = await fetch(`https://www.wikiloc.com/wikiloc/download.do?id=${trailId}`, {
+      headers: { "User-Agent": UA },
       redirect: "follow",
     });
     if (res.ok) {
       const gpx = await res.text();
-      if (gpx.includes("<gpx")) {
-        return { gpx, filename: `wikiloc_${info.id}.gpx` };
-      }
+      if (gpx.includes("<gpx")) return { gpx, filename: `wikiloc_${trailId}.gpx` };
     }
   } catch (e) {}
 
-  return {
-    gpx: null,
-    message: "לא הצלחתי להוריד מויקילוק. ייתכן שהמסלול דורש חשבון פרימיום.",
-  };
+  return { gpx: null, message: "לא הצלחתי להוריד מויקילוק. ייתכן שנדרש חשבון פרימיום." };
 }
 
 // --- Israel Hiking Map ---
-async function fetchIsraelHiking(link, info) {
-  if (!info.id) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
+async function fetchIsraelHiking(link, parts, id) {
+  const shareId = parts[parts.length - 1];
+  if (!shareId) return { gpx: null, message: "לא הצלחתי לחלץ מזהה מהקישור" };
 
   try {
-    // Israel Hiking Map share API
-    const apiUrl = `https://israelhiking.osm.org.il/api/urls/${info.id}`;
-    const res = await fetch(apiUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
+    const res = await fetch(`https://israelhiking.osm.org.il/api/urls/${shareId}`, {
+      headers: { "User-Agent": UA },
     });
     if (res.ok) {
       const data = await res.json();
       if (data.dataContainer?.routes) {
         const gpx = israelHikingToGpx(data);
-        return { gpx, filename: `israelhiking_${info.id}.gpx` };
+        return { gpx, filename: `israelhiking_${shareId}.gpx` };
       }
     }
   } catch (e) {}
 
-  return {
-    gpx: null,
-    message: "לא הצלחתי להוריד מ-Israel Hiking Map. ודא שהקישור תקין.",
-  };
+  return { gpx: null, message: "לא הצלחתי להוריד מ-Israel Hiking Map. ודא שהקישור תקין." };
 }
 
 // --- Mapeak ---
-async function fetchMapeak(link, info) {
-  return {
-    gpx: null,
-    message: "תמיכה ב-Mapeak בפיתוח. בינתיים, הורד GPX מהאתר ושלח לי.",
-  };
+async function fetchMapeak(link, parts, id) {
+  // Try scraping the page for route data
+  try {
+    const pageRes = await fetch(link, { headers: { "User-Agent": UA }, redirect: "follow" });
+    const html = await pageRes.text();
+    const coordsMatch = html.match(/"coordinates"\s*:\s*(\[[\s\S]*?\]\])/);
+    if (coordsMatch) {
+      const raw = JSON.parse(coordsMatch[1]);
+      const coords = raw.map((c) => ({ lat: c[1], lon: c[0], ele: c[2] }));
+      return { gpx: coordsToGpx(coords, `Mapeak Route`), filename: `mapeak_route.gpx` };
+    }
+  } catch (e) {}
+
+  return { gpx: null, message: "תמיכה ב-Mapeak בפיתוח. הורד GPX מהאתר ושלח לי." };
 }
 
 // --- Helpers ---
@@ -218,13 +243,15 @@ async function fetchMapeak(link, info) {
 function coordsToGpx(coords, name) {
   const points = coords
     .map((c) => {
-      const [lon, lat, ele] = c;
+      const lat = c.lat;
+      const lon = c.lon;
+      const ele = c.ele;
       return `    <trkpt lat="${lat}" lon="${lon}">${ele ? `\n      <ele>${ele}</ele>` : ""}\n    </trkpt>`;
     })
     .join("\n");
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="GPS Heaven">
+<gpx version="1.1" creator="GPS Heaven - gpsheaven.yoffe.net" xmlns="http://www.topografix.com/GPX/1/1">
   <trk>
     <name>${name}</name>
     <trkseg>
@@ -252,9 +279,25 @@ function israelHikingToGpx(data) {
     .join("\n");
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="GPS Heaven">
+<gpx version="1.1" creator="GPS Heaven - gpsheaven.yoffe.net" xmlns="http://www.topografix.com/GPX/1/1">
 ${segments}
 </gpx>`;
+}
+
+// Decode Google-encoded polyline
+function decodePolyline(encoded) {
+  const coords = [];
+  let index = 0, lat = 0, lon = 0;
+  while (index < encoded.length) {
+    let b, shift = 0, result = 0;
+    do { b = encoded.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+    lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+    shift = 0; result = 0;
+    do { b = encoded.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+    lon += (result & 1) ? ~(result >> 1) : (result >> 1);
+    coords.push({ lat: lat / 1e5, lon: lon / 1e5 });
+  }
+  return coords;
 }
 
 module.exports = { detectService, fetchGpxFromLink, SERVICES };
