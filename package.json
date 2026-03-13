@@ -1,0 +1,19 @@
+{
+  "name": "gpx-angel-bot",
+  "version": "1.0.0",
+  "description": "Telegram bot for GPX file fetching, healing and library",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "node-telegram-bot-api": "^0.66.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5"
+  }
+}

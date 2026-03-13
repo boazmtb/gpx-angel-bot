@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: gpx-angel-bot
+    runtime: node
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_CHAT_ID
+        value: "447625074"
