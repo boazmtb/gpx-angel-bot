@@ -60,16 +60,89 @@ bot.onText(/\/help/, (msg) => {
 });
 
 // --- /search command ---
-bot.onText(/\/search\s+(.+)/, (msg, match) => {
+bot.onText(/\/search\s+(.+)/, async (msg, match) => {
   const chatId = msg.chat.id;
   const query = match[1].trim();
-  // TODO: search D1 database via admin API
-  bot.sendMessage(chatId,
-    `🔍 מחפש: *${query}*\n\n` +
-    `⏳ הספרייה עדיין בבנייה. בקרוב תוכל לחפש מסלולים כאן!\n` +
-    `בינתיים, נסה באתר: ${GPX_HEAVEN_URL}`,
-    { parse_mode: "Markdown" }
-  );
+
+  bot.sendMessage(chatId, `🔍 מחפש: *${query}*...`, { parse_mode: "Markdown" });
+
+  const results = [];
+
+  // Search admin DB
+  try {
+    const res = await fetch(`https://admin.weather.yoffe.net/api/gpx/search?q=${encodeURIComponent(query)}`);
+    if (res.ok) {
+      const data = await res.json();
+      for (const r of (data.results || []).slice(0, 5)) {
+        results.push({ name: r.name, source: r.source || "ספרייה", dbId: r.id });
+      }
+    }
+  } catch (e) {}
+
+  // Search Israel Hiking Map
+  try {
+    const res = await fetch(`https://israelhiking.osm.org.il/api/search/${encodeURIComponent(query)}`);
+    if (res.ok) {
+      const data = await res.json();
+      for (const r of (data || []).slice(0, 5)) {
+        if (r.displayName) {
+          results.push({
+            name: r.displayName,
+            source: "Israel Hiking Map",
+            osmId: r.source ? `${r.source.type}_${r.source.id}` : null,
+          });
+        }
+      }
+    }
+  } catch (e) {}
+
+  if (results.length === 0) {
+    bot.sendMessage(chatId, `😕 לא נמצאו מסלולים עבור: *${query}*\n\nנסה מילות חיפוש אחרות.`, { parse_mode: "Markdown" });
+    return;
+  }
+
+  let reply = `📍 נמצאו ${results.length} תוצאות עבור: *${query}*\n\n`;
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    reply += `${i + 1}. *${r.name}* (${r.source})`;
+    if (r.osmId) reply += `\n   /trail\\_${r.osmId}`;
+    if (r.dbId) reply += `\n   /getgpx ${r.name}`;
+    reply += "\n\n";
+  }
+  reply += `🌐 חיפוש מלא: ${GPX_HEAVEN_URL}`;
+
+  bot.sendMessage(chatId, reply, { parse_mode: "Markdown" });
+});
+
+// --- /trail_ command - download trail GPX by OSM ID ---
+bot.onText(/\/trail_(.+)/, async (msg, match) => {
+  const chatId = msg.chat.id;
+  const osmId = match[1].trim();
+
+  bot.sendMessage(chatId, `⏳ מוריד GPX עבור: *${osmId}*...`, { parse_mode: "Markdown" });
+
+  try {
+    const res = await fetch(`https://gpsheaven.yoffe.net/api/trail-gpx?id=${osmId}`);
+    if (res.ok) {
+      const gpx = await res.text();
+      if (gpx.includes("<gpx")) {
+        const gpxBuffer = Buffer.from(gpx, "utf-8");
+        const filename = `${osmId.replace("_", "")}.gpx`;
+        await bot.sendDocument(chatId, gpxBuffer, {
+          caption: `✅ *${osmId}* — הנה ה-GPX!\n📁 ${filename}\n🗺️ מקור: Israel Hiking Map`,
+          parse_mode: "Markdown",
+        }, {
+          filename,
+          contentType: "application/gpx+xml",
+        });
+        return;
+      }
+    }
+    const err = await res.json().catch(() => ({}));
+    bot.sendMessage(chatId, `❌ ${err.error || "לא הצלחתי להוריד את המסלול."}`, { parse_mode: "Markdown" });
+  } catch (e) {
+    bot.sendMessage(chatId, `❌ שגיאה בהורדת המסלול. נסה שוב.`);
+  }
 });
 
 // --- /kkl command ---
@@ -144,7 +217,7 @@ bot.on("message", async (msg) => {
   const urlMatch = text.match(/https?:\/\/[^\s]+/);
   if (!urlMatch) return; // not a link, ignore
 
-  const link = urlMatch[0];
+  const link = urlMatch[0].replace(/\/flyover\/?$/, '').replace(/[.,;!?)]+$/, '');
   const service = detectService(link);
 
   if (!service) {
