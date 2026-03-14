@@ -66,20 +66,9 @@ async function fetchStrava(link, parts, id) {
     } catch (e) {}
   }
 
-  // Try scraping page for polyline
-  try {
-    const pageRes = await fetch(link, { headers: { "User-Agent": UA }, redirect: "follow" });
-    const html = await pageRes.text();
-    const polyMatch = html.match(/"polyline"\s*:\s*"([^"]+)"/);
-    if (polyMatch) {
-      const coords = decodePolyline(polyMatch[1]);
-      return { gpx: coordsToGpx(coords, `Strava ${isRoute ? "Route" : "Activity"} ${id}`), filename: `strava_${id}.gpx` };
-    }
-  } catch (e) {}
-
   return {
     gpx: null,
-    message: "פעילות סטרבה לא ציבורית או לא זמינה. נסה: הגדרות פרטיות → Everyone, או הורד GPX מהאפליקציה ושלח לי.",
+    message: "סטרבה חוסמת גישה ללא התחברות.\n\nמה לעשות:\n1. פתח את האפליקציה → הפעילות → ⋯ → Export GPX\n2. שלח לי את הקובץ ואתקן אותו",
   };
 }
 
